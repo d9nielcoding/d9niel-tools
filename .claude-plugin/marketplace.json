@@ -1,0 +1,16 @@
+{
+  "name": "d9niel-tools",
+  "description": "阿志的個人工具集：文體模仿 skill 等。",
+  "owner": {
+    "name": "D9niel",
+    "url": "https://github.com/d9nielcoding"
+  },
+  "plugins": [
+    {
+      "name": "d9niel-tools",
+      "source": "./",
+      "description": "wayne-style：用「Wayne 體」（萬安體）生成高密度安撫、低密度承諾的公關回應。僅限顯式呼叫。",
+      "category": "productivity"
+    }
+  ]
+}

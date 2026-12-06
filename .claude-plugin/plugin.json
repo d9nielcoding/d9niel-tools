@@ -1,0 +1,19 @@
+{
+  "name": "d9niel-tools",
+  "version": "0.1.0",
+  "description": "阿志的個人工具集。目前收錄 wayne-style（萬安體）文體模仿 skill。",
+  "author": {
+    "name": "D9niel",
+    "url": "https://github.com/d9nielcoding"
+  },
+  "homepage": "https://github.com/d9nielcoding/d9niel-tools",
+  "repository": "https://github.com/d9nielcoding/d9niel-tools",
+  "license": "MIT",
+  "keywords": [
+    "writing",
+    "style",
+    "parody",
+    "zh-tw"
+  ],
+  "agents": []
+}
