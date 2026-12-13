@@ -1,0 +1,282 @@
+/* Screen time uploader - START (this must be the first line in Tasker) */
+/*
+ * For the Tasker "Java Code" action (BeanShell).
+ * Paste the WHOLE file into the code field. See README.md (zh-TW).
+ *
+ * Reads:   Tasker global ScreenTimeWebhook   webhook URL. Set it on the phone only.
+ *          Tasker global ScreenTimeLastSent  last date uploaded successfully.
+ * Writes:  Tasker global ScreenTimeLastSent
+ * Returns: a one-line status that starts with OK, DRYRUN or FAIL.
+ *
+ * Written for BeanShell: no generics, no lambdas, no for-each, no
+ * ternary, block comments only, ASCII only, and no percent sign anywhere
+ * in the code (Tasker may treat one as the start of a Tasker variable).
+ * It also has no double pipe, double asterisk, double underscore, double
+ * tilde or backtick, because chat apps eat those as text formatting.
+ *
+ * Every Android, OkHttp and org.json class is written with its full
+ * package name, so nothing depends on import lines being present.
+ */
+
+/* Checked at the start of the main part to detect a paste that lost its top. */
+int ST_HEAD_PRESENT = 1;
+
+/* ---- settings ---- */
+String TZ_ID = "Asia/Taipei";
+/* How many earlier days to re-send when they were never uploaded. */
+int MAX_BACKFILL_DAYS = 3;
+/* true: leave out the home screen launcher and the system UI, like Digital Wellbeing does. */
+boolean EXCLUDE_LAUNCHER = true;
+/* Read this far before midnight so an app left open across midnight is counted. */
+long LOOKBACK_MS = 6L * 60L * 60L * 1000L;
+int HTTP_ATTEMPTS = 2;
+long HTTP_RETRY_WAIT_MS = 15000L;
+
+long DAY_MS = 24L * 60L * 60L * 1000L;
+
+/* UsageEvents.Event type numbers (constants need API 29, the numbers work everywhere). */
+int EV_RESUMED = 1;
+int EV_PAUSED = 2;
+int EV_SCREEN_OFF = 16;
+int EV_KEYGUARD_HIDDEN = 18;
+int EV_STOPPED = 23;
+int EV_SHUTDOWN = 26;
+int EV_STARTUP = 27;
+
+/* Adds the part of [from, to] that lies inside [winStart, winEnd] to totals[pkg]. */
+void addInterval(java.util.HashMap totals, String pkg, long from, long to, long winStart, long winEnd) {
+    long a = from;
+    long b = to;
+    if (a < winStart) a = winStart;
+    if (b > winEnd) b = winEnd;
+    if (b <= a) return;
+    Long prev = (Long) totals.get(pkg);
+    long sum = b - a;
+    if (prev != null) sum = sum + prev.longValue();
+    totals.put(pkg, Long.valueOf(sum));
+}
+
+/* Closes every open foreground session at time t. */
+void closeAll(java.util.HashMap openSessions, java.util.HashMap totals, long t, long winStart, long winEnd) {
+    java.util.Iterator it = openSessions.keySet().iterator();
+    while (it.hasNext()) {
+        String key = (String) it.next();
+        Long started = (Long) openSessions.get(key);
+        String pkg = key.substring(0, key.indexOf("/"));
+        addInterval(totals, pkg, started.longValue(), t, winStart, winEnd);
+    }
+    openSessions.clear();
+}
+
+String appLabel(android.content.pm.PackageManager pm, String pkg) {
+    try {
+        android.content.pm.ApplicationInfo info = pm.getApplicationInfo(pkg, 0);
+        CharSequence label = pm.getApplicationLabel(info);
+        if (label != null) {
+            String s = label.toString();
+            if (s.length() > 0) return s;
+        }
+    } catch (Exception e) {
+        /* Uninstalled or hidden package: fall back to the package name. */
+    }
+    return pkg;
+}
+
+/* Builds the JSON payload for one day. winEnd is "now" for today, midnight for past days. */
+org.json.JSONObject buildPayload(String dateStr, long winStart, long winEnd) {
+    android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager) context.getSystemService("usagestats");
+    android.content.pm.PackageManager pm = context.getPackageManager();
+
+    String launcherPkg = null;
+    if (EXCLUDE_LAUNCHER) {
+        try {
+            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
+            home.addCategory(android.content.Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri = pm.resolveActivity(home, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) launcherPkg = ri.activityInfo.packageName;
+        } catch (Exception e) {
+            launcherPkg = null;
+        }
+    }
+
+    java.util.HashMap openSessions = new java.util.HashMap();
+    java.util.HashMap totals = new java.util.HashMap();
+    int unlockCount = 0;
+
+    android.app.usage.UsageEvents events = usm.queryEvents(winStart - LOOKBACK_MS, winEnd);
+    /* Nested class: loaded by its binary name so no parser has to resolve Outer.Inner. */
+    Object ev = Class.forName("android.app.usage.UsageEvents$Event").newInstance();
+    while (events.hasNextEvent()) {
+        events.getNextEvent(ev);
+        int evType = ev.getEventType();
+        boolean isEnd = false;
+        if (evType == EV_PAUSED) isEnd = true;
+        if (evType == EV_STOPPED) isEnd = true;
+        boolean isOff = false;
+        if (evType == EV_SCREEN_OFF) isOff = true;
+        if (evType == EV_SHUTDOWN) isOff = true;
+        if (evType == EV_RESUMED) {
+            String key = ev.getPackageName() + "/" + ev.getClassName();
+            if (!openSessions.containsKey(key)) openSessions.put(key, Long.valueOf(ev.getTimeStamp()));
+        } else if (isEnd) {
+            String key = ev.getPackageName() + "/" + ev.getClassName();
+            Long started = (Long) openSessions.remove(key);
+            if (started != null) {
+                addInterval(totals, ev.getPackageName(), started.longValue(), ev.getTimeStamp(), winStart, winEnd);
+            }
+        } else if (isOff) {
+            closeAll(openSessions, totals, ev.getTimeStamp(), winStart, winEnd);
+        } else if (evType == EV_STARTUP) {
+            /* Rebooted without a clean shutdown: the end time is unknown, drop those sessions. */
+            openSessions.clear();
+        } else if (evType == EV_KEYGUARD_HIDDEN) {
+            long t = ev.getTimeStamp();
+            if (t >= winStart && t < winEnd) unlockCount = unlockCount + 1;
+        }
+    }
+    /* Whatever is still in the foreground counts up to the end of the window. */
+    closeAll(openSessions, totals, winEnd, winStart, winEnd);
+
+    /* Collect, drop excluded packages, sort by time descending. */
+    java.util.ArrayList pkgs = new java.util.ArrayList();
+    long totalMs = 0L;
+    java.util.Iterator it = totals.keySet().iterator();
+    while (it.hasNext()) {
+        String pkg = (String) it.next();
+        if (EXCLUDE_LAUNCHER) {
+            if (pkg.equals("com.android.systemui")) continue;
+            if (launcherPkg != null && pkg.equals(launcherPkg)) continue;
+        }
+        long ms = ((Long) totals.get(pkg)).longValue();
+        totalMs = totalMs + ms;
+        int pos = 0;
+        while (pos < pkgs.size() && ((Long) totals.get((String) pkgs.get(pos))).longValue() >= ms) pos = pos + 1;
+        pkgs.add(pos, pkg);
+    }
+
+    org.json.JSONArray apps = new org.json.JSONArray();
+    for (int i = 0; i < pkgs.size(); i = i + 1) {
+        String pkg = (String) pkgs.get(i);
+        long ms = ((Long) totals.get(pkg)).longValue();
+        long minutes = (ms + 30000L) / 60000L;
+        /* Apps under 30 seconds round to 0 minutes: they stay in the total but are not listed. */
+        if (minutes < 1L) continue;
+        org.json.JSONObject app = new org.json.JSONObject();
+        app.put("name", appLabel(pm, pkg));
+        app.put("package", pkg);
+        app.put("minutes", minutes);
+        apps.put(app);
+    }
+
+    org.json.JSONObject payload = new org.json.JSONObject();
+    payload.put("date", dateStr);
+    payload.put("total_minutes", (totalMs + 30000L) / 60000L);
+    /* KEYGUARD_HIDDEN exists from Android 9 (API 28). */
+    if (android.os.Build.VERSION.SDK_INT >= 28) payload.put("unlocks", unlockCount);
+    else payload.put("unlocks", org.json.JSONObject.NULL);
+    payload.put("device", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+    payload.put("apps", apps);
+    return payload;
+}
+
+/* POSTs the JSON with OkHttp3 (bundled with Tasker's Java Code action).
+   Returns the HTTP status, or -1 when the request could not be made. */
+int postJson(String urlStr, String json) {
+    try {
+        okhttp3.OkHttpClient client = new okhttp3.OkHttpClient();
+        okhttp3.RequestBody body = okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json; charset=utf-8"), json);
+        okhttp3.Request request = new okhttp3.Request.Builder().url(urlStr).post(body).build();
+        okhttp3.Response response = client.newCall(request).execute();
+        int httpCode = response.code();
+        response.close();
+        return httpCode;
+    } catch (Exception e) {
+        /* Never put the exception text in the result: it can contain the URL. */
+        return -1;
+    }
+}
+
+/* Sends one day, trying HTTP_ATTEMPTS times. Returns the last HTTP status (-1: no connection). */
+int sendWithRetry(String urlStr, String json) {
+    int httpCode = -1;
+    for (int attempt = 1; attempt <= HTTP_ATTEMPTS; attempt = attempt + 1) {
+        httpCode = postJson(urlStr, json);
+        if (httpCode >= 200 && httpCode < 300) return httpCode;
+        if (attempt < HTTP_ATTEMPTS) Thread.sleep(HTTP_RETRY_WAIT_MS);
+    }
+    return httpCode;
+}
+
+/* The whole job. Everything lives in functions: old BeanShell versions lose
+   assignments made inside loops at the top level of a script. */
+String runAll() {
+    /* 1. Usage access must be granted to Tasker, otherwise queryEvents silently returns nothing. */
+    int opMode = 0;
+    try {
+        android.app.AppOpsManager aom = (android.app.AppOpsManager) context.getSystemService("appops");
+        opMode = aom.checkOpNoThrow("android:get_usage_stats", android.os.Process.myUid(), context.getPackageName());
+    } catch (Exception e) {
+        /* Could not check: carry on and let the numbers speak. */
+        opMode = 0;
+    }
+    if (opMode != 0) return "FAIL no usage access: allow Tasker in Settings > Usage access";
+
+    /* 2. Work out which days to send: today always, plus recent days that never went through. */
+    java.util.TimeZone tz = java.util.TimeZone.getTimeZone(TZ_ID);
+    java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat("yyyy-MM-dd");
+    fmt.setTimeZone(tz);
+    long now = System.currentTimeMillis();
+    java.util.Calendar cal = java.util.Calendar.getInstance(tz);
+    cal.setTimeInMillis(now);
+    cal.set(java.util.Calendar.HOUR_OF_DAY, 0);
+    cal.set(java.util.Calendar.MINUTE, 0);
+    cal.set(java.util.Calendar.SECOND, 0);
+    cal.set(java.util.Calendar.MILLISECOND, 0);
+    long todayStart = cal.getTimeInMillis();
+
+    String webhook = tasker.getVariable("ScreenTimeWebhook");
+    if (webhook == null) webhook = "";
+    webhook = webhook.trim();
+    String lastSent = tasker.getVariable("ScreenTimeLastSent");
+    if (lastSent == null) lastSent = "";
+
+    /* 3. No URL yet: compute today only and show the numbers, send nothing. */
+    if (webhook.length() == 0) {
+        org.json.JSONObject preview = buildPayload(fmt.format(new java.util.Date(todayStart)), todayStart, now);
+        return "DRYRUN (ScreenTimeWebhook not set) " + preview.getString("date")
+            + " total=" + preview.get("total_minutes") + "min apps=" + preview.getJSONArray("apps").length()
+            + " unlocks=" + preview.get("unlocks");
+    }
+
+    /* 4. Send, oldest day first. Stop at the first failure so days stay in order. */
+    String summary = "";
+    for (int back = MAX_BACKFILL_DAYS; back >= 0; back = back - 1) {
+        long dayStart = todayStart - back * DAY_MS;
+        String dateStr = fmt.format(new java.util.Date(dayStart));
+        if (back > 0) {
+            /* Past days are only re-sent when we know an earlier day worked and this one did not. */
+            if (lastSent.length() == 0) continue;
+            if (dateStr.compareTo(lastSent) <= 0) continue;
+        }
+        long dayEnd = dayStart + DAY_MS;
+        if (dayEnd > now) dayEnd = now;
+
+        org.json.JSONObject payload = buildPayload(dateStr, dayStart, dayEnd);
+        int httpCode = sendWithRetry(webhook, payload.toString());
+        if (httpCode == -1) return "FAIL " + dateStr + " network error (will retry on next run)" + summary;
+        if (httpCode < 200) return "FAIL " + dateStr + " HTTP " + httpCode + " (will retry on next run)" + summary;
+        if (httpCode >= 300) return "FAIL " + dateStr + " HTTP " + httpCode + " (will retry on next run)" + summary;
+
+        tasker.setVariable("ScreenTimeLastSent", dateStr);
+        lastSent = dateStr;
+        summary = summary + " " + dateStr + "=" + payload.get("total_minutes") + "min";
+    }
+    return "OK sent" + summary;
+}
+
+/* ---- main ---- */
+
+/* If the top of this file did not make it into Tasker, say so instead of failing oddly. */
+if (ST_HEAD_PRESENT == void) return "FAIL paste incomplete: the top of the code is missing, paste the whole file again";
+
+return runAll();

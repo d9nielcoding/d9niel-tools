@@ -21,6 +21,12 @@
 
 `wayne-style` 可調整情境（不限市政，公司內部信、延期說明都行）、長度（可壓成一段）、濃度（「再廢一點」或「稍微實一點」）。產出是文體模仿的練習或諷刺作品，skill 不會替產出加上真實人物署名、官方版面或出處。
 
+### 其他
+
+| 工具 | 位置 | 用途 |
+|---|---|---|
+| `android-screen-time` | [`android-screen-time/README.md`](android-screen-time/README.md) | Android 手機用 Tasker 每天 23:55 把螢幕使用時間送到 Orca webhook。不屬於 Claude Code plugin。 |
+
 ## 安裝 skills（Claude Code plugin）
 
 在 Claude Code 裡執行：

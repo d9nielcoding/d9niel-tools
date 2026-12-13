@@ -1,0 +1,11 @@
+{
+  "date": "2026-01-01",
+  "total_minutes": 187,
+  "unlocks": 42,
+  "device": "TEST curl",
+  "apps": [
+    { "name": "YouTube", "package": "com.google.android.youtube", "minutes": 95 },
+    { "name": "Chrome", "package": "com.android.chrome", "minutes": 61 },
+    { "name": "LINE", "package": "jp.naver.line.android", "minutes": 31 }
+  ]
+}
